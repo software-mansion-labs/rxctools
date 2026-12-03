@@ -3,12 +3,13 @@
 use crate::util::{Error, Result};
 use plist::{Dictionary, Value};
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// How long rxc waits for usbmuxd's and lockdown's replies and for a service's TLS handshake.
+/// How long rxc waits to reach usbmuxd over TCP, for usbmuxd's, lockdown's and remotepairingdeviced's
+/// replies, and for a service's TLS handshake.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub enum Stream {
@@ -77,8 +78,17 @@ fn open_socket() -> Result<Stream> {
     let (scheme, rest) = addr.split_once("://").unwrap();
     let s = match scheme {
         "tcp" => {
-            let s = TcpStream::connect(rest)
-                .map_err(|e| Error::msg(format!("connect usbmuxd {rest}: {e}")))?;
+            let fail = |e: std::io::Error| Error::msg(format!("connect usbmuxd {rest}: {e}"));
+            let mut err: std::io::Error = std::io::ErrorKind::NotFound.into();
+            let s = rest
+                .to_socket_addrs()
+                .map_err(fail)?
+                .find_map(|a| {
+                    TcpStream::connect_timeout(&a, REPLY_TIMEOUT)
+                        .map_err(|e| err = e)
+                        .ok()
+                })
+                .ok_or_else(|| fail(err))?;
             s.set_nodelay(true).ok();
             Stream::Tcp(s)
         }
@@ -311,6 +321,10 @@ mod tests {
         };
         assert_eq!(s.read_timeout().unwrap(), Some(REPLY_TIMEOUT));
         std::fs::remove_file(&path).unwrap();
+        // every address of a name is tried, not only the first (localhost is often ::1 first)
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        set_socket_address(&format!("localhost:{}", tcp.local_addr().unwrap().port()));
+        assert!(matches!(Mux::connect().unwrap().s, Stream::Tcp(_)));
         *ADDRESS.lock().unwrap() = None;
         unsafe { std::env::remove_var("USBMUXD_SOCKET_ADDRESS") };
     }

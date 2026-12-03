@@ -20,6 +20,8 @@ pub const LOCKDOWN_SERVICE: &str = "com.apple.dt.remotepairingdeviced.lockdown";
 /// neither pairs nor verifies.
 pub fn peer_device_info(dev: &mut Device) -> Result<J> {
     let mut s = dev.connect_service(LOCKDOWN_SERVICE)?;
+    // a stuck remotepairingdeviced may never answer
+    s.set_read_timeout(Some(crate::usbmux::REPLY_TIMEOUT))?;
     s.write_all(&rppairing_frame(&json!({
         "message": {"plain": {"_0": {"request": {"_0": {"handshake": {"_0": {
             "hostOptions": {"attemptPairVerify": true}, "wireProtocolVersion": 19,

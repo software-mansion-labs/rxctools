@@ -28,6 +28,7 @@ rxc devicectl device process launch --device <udid> com.apple.Preferences     # 
 | `codesign` and Xcode's signing step | `rxc sign` | `app`: re-signs an .app or .ipa with a .p12 and a provisioning profile |
 | macOS `log collect --device` | `rxc log` | `collect`: the device's unified log as a `.logarchive` |
 | none | `rxc lockdown` | `get`, `set`: the device's lockdown values, such as `ProductVersion` or `Language` |
+| none | `rxc remotepairing` | `info`: what remotepairingdeviced, the service Xcode pairs through, says about the device |
 
 ## Getting started
 
@@ -75,6 +76,7 @@ with their SHA-256 in `SHA256SUMS`.
 | `rxc profile list`, `rxc profile remove <identifier>`, `rxc profile cloud-configuration` | configuration profiles installed outside device management (plus its own enrollment profile, with `PayloadRemovalDisallowed`), removing one of them, and the cloud configuration with `IsSupervised` |
 | `rxc log collect --output <path.logarchive> [--last <n>m\|h\|d]` | no tunnel needed; `log show` reads the result |
 | `rxc lockdown get [--domain <domain>] [<key>]`, `rxc lockdown set [--domain <domain>] <key> <string value>` | e.g. `get PasswordProtected`, `get --domain com.apple.fmip IsAssociated`, `set --domain com.apple.international Language en` |
+| `rxc remotepairing info` | no tunnel and no RemotePairing pairing, only the lockdown pair record; each step waits at most 10 s for an answer |
 
 Common options are devicectl's: `--device`/`-d` (the first device when left out), `-v`, `-q`, and
 `--json-output`/`-j <path or ->`, which writes the document devicectl would, with results shaped
