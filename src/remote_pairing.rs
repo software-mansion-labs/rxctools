@@ -20,6 +20,8 @@ pub const LOCKDOWN_SERVICE: &str = "com.apple.dt.remotepairingdeviced.lockdown";
 /// neither pairs nor verifies.
 pub fn peer_device_info(dev: &mut Device) -> Result<J> {
     let mut s = dev.connect_service(LOCKDOWN_SERVICE)?;
+    // a stuck remotepairingdeviced may never answer
+    s.set_read_timeout(Some(crate::usbmux::REPLY_TIMEOUT))?;
     s.write_all(&rppairing_frame(&json!({
         "message": {"plain": {"_0": {"request": {"_0": {"handshake": {"_0": {
             "hostOptions": {"attemptPairVerify": true}, "wireProtocolVersion": 19,
@@ -27,10 +29,15 @@ pub fn peer_device_info(dev: &mut Device) -> Result<J> {
         "originatedBy": "host", "sequenceNumber": 0,
     })))?;
     s.flush()?;
-    read_rppairing(&mut s)?
+    let reply = read_rppairing(&mut s)?;
+    reply
         .pointer("/message/plain/_0/response/_1/handshake/_0/peerDeviceInfo")
         .cloned()
-        .ok_or_else(|| Error::msg("remotepairingdeviced: no peerDeviceInfo in the handshake"))
+        .ok_or_else(|| {
+            Error::msg(format!(
+                "remotepairingdeviced: no peerDeviceInfo in the handshake: {reply}"
+            ))
+        })
 }
 
 fn rppairing_frame(v: &J) -> Vec<u8> {

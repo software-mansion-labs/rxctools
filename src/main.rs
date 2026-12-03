@@ -5,7 +5,8 @@
 //! the device's lockdown values.
 
 use rxctools::{
-    debug, image, info, instruments, lockdown, services, sign, tunnel, usbmux, util, xctest, xpc,
+    debug, image, info, instruments, lockdown, remote_pairing, services, sign, tunnel, usbmux,
+    util, xctest, xpc,
 };
 
 use lockdown::Device;
@@ -100,6 +101,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "lockdown set",
         "--device <udid> [--domain <domain>] <key> <string value>",
     ),
+    ("remotepairing info", "--device <udid>"),
 ];
 
 const OPTIONS: &str = "options:
@@ -656,6 +658,12 @@ fn run(command: &str, rest: &[String], a: &Args) -> Result<J> {
             say(format!("{key} set to {value}."));
             json!({"deviceIdentifier": d.udid(), "domain": domain, "key": key, "value": value})
         }
+        "remotepairing info" => {
+            let mut d = Device::open(a.udid(), true, 1)?;
+            let info = remote_pairing::peer_device_info(&mut d)?;
+            say(serde_json::to_string_pretty(&info)?);
+            json!({"deviceIdentifier": d.udid(), "peerDeviceInfo": info})
+        }
         _ => unreachable!("{command} is in COMMANDS"),
     })
 }
@@ -1129,6 +1137,7 @@ mod tests {
             "profile",
             "log",
             "lockdown",
+            "remotepairing",
         ];
         for (c, _) in super::COMMANDS {
             assert!(tools.contains(&c.split(' ').next().unwrap()), "{c}");
