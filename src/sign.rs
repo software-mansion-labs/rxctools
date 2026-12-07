@@ -38,7 +38,8 @@ impl Signer {
 
     /// A signer without the private key: the certificate is the one the profile lists, and `cms`
     /// turns each code directory into the DER CMS signature over it, as the key holder does with
-    /// [`rxc_sign::signed_attrs`] and [`rxc_sign::cms`].
+    /// [`rxc_sign::signed_attrs`] and [`rxc_sign::cms`]. Nested bundles and Mach-O files sign in
+    /// parallel on rayon's global pool, so `cms` may be called concurrently from multiple threads.
     pub fn remote(
         profile: &[u8],
         cms: impl Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync + 'static,
@@ -242,17 +243,17 @@ fn sign_nested(
             if ext == "dSYM" {
                 continue;
             } else if BUNDLE_EXTENSIONS.contains(&ext) && p.join("Info.plist").exists() {
-                signing.push(p);
+                signing.push((p, true));
             } else {
                 sign_nested(&p, main_exe, signer, prov)?;
             }
         } else if ft.is_file() && p != main_exe && is_macho(&p)? {
-            signing.push(p);
+            signing.push((p, false));
         }
     }
     // the bundles and Mach-O files side by side sign on all cores
-    signing.into_par_iter().try_for_each(|p| {
-        if !p.is_dir() {
+    signing.into_par_iter().try_for_each(|(p, is_dir)| {
+        if !is_dir {
             let stem = p.file_stem().unwrap_or_default().to_string_lossy();
             return sign_file(
                 &p,
@@ -719,12 +720,17 @@ fn zip_dir(src: &Path, out: &Path) -> Result<()> {
     use rayon::prelude::*;
     let zerr = |e: zip::result::ZipError| Error::msg(format!("{}: {e}", out.display()));
     let mut w = zip::ZipWriter::new(std::fs::File::create(out)?);
-    let files = tree(src)?;
-    let len = |rel: &String| std::fs::symlink_metadata(src.join(rel)).map_or(0, |m| m.len());
+    let files: Vec<(String, u64)> = tree(src)?
+        .into_iter()
+        .map(|rel| {
+            let len = std::fs::symlink_metadata(src.join(&rel)).map_or(0, |m| m.len());
+            (rel, len)
+        })
+        .collect();
     let mut rest = &files[..];
-    while let [first, ..] = rest {
+    while let [(first, first_len), ..] = rest {
         // a file bigger than a batch goes straight into the archive
-        if len(first) > ZIP_BATCH {
+        if *first_len > ZIP_BATCH {
             add_file(&mut w, src, first)?;
             rest = &rest[1..];
             continue;
@@ -734,15 +740,15 @@ fn zip_dir(src: &Path, out: &Path) -> Result<()> {
         let mut size = 0;
         let n = rest
             .iter()
-            .take_while(|rel| {
-                size += len(rel);
+            .take_while(|(_, len)| {
+                size += len;
                 size <= ZIP_BATCH
             })
             .count();
         let (batch, more) = rest.split_at(n);
         let parts = batch
             .par_iter()
-            .map(|rel| zip_file(src, rel))
+            .map(|(rel, _)| zip_file(src, rel))
             .collect::<Result<Vec<_>>>()?;
         for p in parts {
             w.merge_archive(p).map_err(zerr)?;
@@ -1168,10 +1174,16 @@ mod tests {
             Value::from("com.example.app.tests")
         );
 
-        // .ipa in, .ipa out, executables stay executable
+        // .ipa in, .ipa out, executables and symlinks survive both direct and batched zip paths
+        use std::os::unix::fs::PermissionsExt;
         let ipa = root.join("T.ipa");
         let payload = root.join("ipa");
-        copy_tree(&app, &payload.join("Payload/T.app")).unwrap();
+        let staged_app = payload.join("Payload/T.app");
+        copy_tree(&app, &staged_app).unwrap();
+        let script = staged_app.join("tool.sh");
+        fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("a.txt", staged_app.join("a-link")).unwrap();
         zip_dir(&payload, &ipa).unwrap();
         let signed_ipa = default_output(&ipa);
         assert_eq!(signed_ipa, root.join("T-signed.ipa"));
@@ -1185,10 +1197,21 @@ mod tests {
         sign_app(&app, &app_ipa, &s, &prof, None).unwrap();
         crate::util::unzip(&app_ipa, &root.join("unpacked-app")).unwrap();
         check(&root.join("unpacked-app/Payload/T.app/T"), &[]);
-        use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             fs::metadata(&exe).unwrap().permissions().mode() & 0o111,
             0o111
+        );
+        assert_eq!(
+            fs::metadata(unpacked.join("Payload/T.app/tool.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::read_link(unpacked.join("Payload/T.app/a-link")).unwrap(),
+            Path::new("a.txt")
         );
 
         // refuses what the profile does not allow
