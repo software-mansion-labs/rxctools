@@ -267,7 +267,9 @@ pub fn run_daemon(udid: Option<&str>, api: &str, proxy_port: u16) -> Result<()> 
     }
     crate::debug!("tunnel API listening", "address" => api);
 
-    let (mut link, params, udid) = open_link(&mut Device::open(udid, true, 1)?)?;
+    let mut dev = Device::open(udid, true, 1)?;
+    let connection_type = dev.entry.connection_type.clone();
+    let (mut link, params, udid) = open_link(&mut dev)?;
 
     let listener_std = std::net::TcpListener::bind(("127.0.0.1", proxy_port))?;
     let proxy_port = listener_std.local_addr()?.port();
@@ -296,7 +298,7 @@ pub fn run_daemon(udid: Option<&str>, api: &str, proxy_port: u16) -> Result<()> 
             };
             *shared.info.lock().unwrap() = Some(json!({
                 "identifier": udid, "address": addr.to_string(), "rsdPort": rsd_port,
-                "proxyPort": proxy_port, "services": services,
+                "proxyPort": proxy_port, "services": services, "connectionType": connection_type,
             }));
             crate::info!("tunnel ready", "device" => udid, "proxyPort" => proxy_port);
         });
@@ -322,6 +324,7 @@ pub struct OwnTunnel {
 }
 
 pub fn open(dev: &mut Device) -> Result<OwnTunnel> {
+    let connection_type = dev.entry.connection_type.clone();
     let (mut link, params, udid) = open_link(dev)?;
     let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
     let proxy_port = l.local_addr()?.port();
@@ -340,6 +343,7 @@ pub fn open(dev: &mut Device) -> Result<OwnTunnel> {
             udid,
             proxy_port,
             services: BTreeMap::new(),
+            connection_type,
         },
         rsd: xpc::Rsd {
             udid: String::new(),
@@ -768,6 +772,8 @@ pub struct Tunnel {
     pub udid: String,
     pub proxy_port: u16,
     pub services: BTreeMap<String, u16>,
+    /// usbmux's `ConnectionType` of the device: `USB` or `Network`.
+    pub connection_type: String,
 }
 
 impl Tunnel {
@@ -813,6 +819,7 @@ impl Tunnel {
             udid,
             proxy_port,
             services: BTreeMap::new(),
+            connection_type: v["connectionType"].as_str().unwrap_or_default().into(),
         };
         match v.get("services").and_then(|s| s.as_object()) {
             Some(s) => {
@@ -856,7 +863,7 @@ impl Tunnel {
     }
 
     /// Shim services speak the lockdown plist protocol after an RSDCheckin.
-    pub fn connect_shim(&self, service: &str) -> Result<TcpStream> {
+    pub fn connect_shim(&self, service: &str) -> Result<Shim> {
         let mut s = self.connect_service(service)?;
         crate::lockdown::write_plist(
             &mut s,
@@ -866,9 +873,34 @@ impl Tunnel {
                 ("Request", "RSDCheckin".into()),
             ]),
         )?;
-        crate::lockdown::read_plist(&mut s)?;
-        crate::lockdown::read_plist(&mut s)?;
-        Ok(s)
+        Ok(Shim { s, checkin: true })
+    }
+}
+
+/// A shim service connection. The RSDCheckin's two replies are read before the first read, so the
+/// first request goes out with the checkin: a round trip less.
+pub struct Shim {
+    pub s: TcpStream,
+    checkin: bool,
+}
+
+impl Read for Shim {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        if std::mem::take(&mut self.checkin) {
+            for _ in 0..2 {
+                crate::lockdown::read_plist(&mut self.s).map_err(|e| std::io::Error::other(e.0))?;
+            }
+        }
+        self.s.read(b)
+    }
+}
+
+impl Write for Shim {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.s.write(b)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.s.flush()
     }
 }
 
@@ -916,11 +948,42 @@ mod tests {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             *s3.info.lock().unwrap() = Some(json!({"identifier": "abc", "address": "fd00::1",
-                "rsdPort": 1, "proxyPort": 9, "services": {"com.apple.x": 5}}));
+                "rsdPort": 1, "proxyPort": 9, "services": {"com.apple.x": 5}, "connectionType": "USB"}));
         });
         let t = Tunnel::find(None, &api).unwrap();
         assert_eq!((t.udid.as_str(), t.rsd_port, t.proxy_port), ("abc", 1, 9));
         assert_eq!(t.port("com.apple.x").unwrap(), 5);
+        assert_eq!(t.connection_type, "USB");
         assert!(Tunnel::find(Some("other"), &api).is_err());
+    }
+
+    #[test]
+    fn shim_request_goes_out_with_the_checkin() {
+        use crate::lockdown::{dict, read_plist, write_plist};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let t = Tunnel {
+            address: Ipv6Addr::LOCALHOST,
+            rsd_port: 0,
+            udid: "u".into(),
+            proxy_port: l.local_addr().unwrap().port(),
+            services: BTreeMap::from([("x.shim.remote".to_string(), 7)]),
+            connection_type: String::new(),
+        };
+        let device = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.read_exact(&mut [0u8; 20]).unwrap();
+            // the request arrives before the device answers the checkin
+            let sent = [read_plist(&mut s).unwrap(), read_plist(&mut s).unwrap()];
+            for r in ["RSDCheckin", "StartService"] {
+                write_plist(&mut s, &dict(&[("Request", r.into())])).unwrap();
+            }
+            write_plist(&mut s, &dict(&[("Value", true.into())])).unwrap();
+            sent.map(|d| d["Request"].as_string().unwrap().to_string())
+        });
+        let mut s = t.connect_shim("x").unwrap();
+        write_plist(&mut s, &dict(&[("Request", "GetValue".into())])).unwrap();
+        assert_eq!(read_plist(&mut s).unwrap(), dict(&[("Value", true.into())]));
+        assert_eq!(device.join().unwrap(), ["RSDCheckin", "GetValue"]);
     }
 }

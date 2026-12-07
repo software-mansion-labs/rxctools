@@ -17,6 +17,7 @@ flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] 
 mio = { version = "1.2.4", features = ["os-poll", "net"] }
 num-bigint = "0.4"
 plist = "1.10.3"
+rayon = "1.12.0"
 rc2 = "0.9.0"
 ring = "0.17.14"
 rxc-sign = { path = "sign" }
@@ -26,7 +27,7 @@ serde_json = "1.0.154"
 smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv6", "socket-tcp", "socket-udp"] }
 uuid = { version = "1.29.0", features = ["v4"] }
 webpki-roots = "1.0.11"
-zip = { version = "9.2.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.2.2", default-features = false, features = ["deflate-flate2-zlib-rs", "rayon"] }
 
 [workspace]
 members = ["sign"]

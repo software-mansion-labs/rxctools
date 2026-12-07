@@ -267,9 +267,10 @@ pub fn unzip(archive: &std::path::Path, dest: &std::path::Path) -> Result<()> {
     let err = |e: zip::result::ZipError| {
         Error::msg(format!("could not unzip {}: {e}", archive.display()))
     };
+    // on all cores; each opens the file itself, since clones of a descriptor share its offset
     zip::ZipArchive::new(std::fs::File::open(archive)?)
         .map_err(err)?
-        .extract(dest)
+        .par_extract_with_reader_factory(dest, || std::fs::File::open(archive))
         .map_err(err)
 }
 

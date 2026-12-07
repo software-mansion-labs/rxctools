@@ -350,7 +350,7 @@ fn run(command: &str, rest: &[String], a: &Args) -> Result<J> {
             .ok_or_else(|| Error::msg(format!("missing <{what}>")))
     };
     Ok(match command {
-        "devicectl list devices" => list_devices()?,
+        "devicectl list devices" => list_devices(a)?,
         "tunnel list" => {
             let (_, body) = tunnel::http_get(tunnel::api_addr(a.opt("--tunnel")), "/tunnels")?;
             let list: J = serde_json::from_str(&body)?;
@@ -419,11 +419,8 @@ fn run(command: &str, rest: &[String], a: &Args) -> Result<J> {
         "devicectl device install app" => install(a, arg("path")?)?,
         "devicectl device uninstall app" => {
             let bundle = arg("bundle-identifier")?;
-            let mut d = Device::open(a.udid(), true, 1)?;
-            services::uninstall(
-                &mut d.connect_service(services::INSTALLATION_PROXY)?,
-                bundle,
-            )?;
+            let mut d = Dev::open(a.udid(), a, 1)?;
+            services::uninstall(&mut d.service(services::INSTALLATION_PROXY)?, bundle)?;
             say("App uninstalled.");
             json!({"deviceIdentifier": d.udid(), "uninstalledApplications": [{"bundleID": bundle}]})
         }
@@ -446,8 +443,8 @@ fn run(command: &str, rest: &[String], a: &Args) -> Result<J> {
             json!({"deviceIdentifier": t.udid, "process": {"processIdentifier": pid}})
         }
         "devicectl device reboot" => {
-            let mut d = Device::open(a.udid(), true, 1)?;
-            services::restart(&mut d.connect_service(services::DIAGNOSTICS)?)?;
+            let mut d = Dev::open(a.udid(), a, 1)?;
+            services::restart(&mut d.service(services::DIAGNOSTICS)?)?;
             say(format!("Rebooting device {}.", d.udid()));
             json!({"deviceIdentifier": d.udid()})
         }
@@ -520,7 +517,7 @@ fn run(command: &str, rest: &[String], a: &Args) -> Result<J> {
             json!({"deviceIdentifier": t.udid, "destination": dest})
         }
         // devmodectl takes the UDID as an argument
-        "devmodectl single" => developer_mode(rest.first().map(|s| s.as_str()).or(a.udid()))?,
+        "devmodectl single" => developer_mode(rest.first().map(|s| s.as_str()).or(a.udid()), a)?,
         "devicectl manage ddis update" => {
             let src = a
                 .opt("--source-dir")
@@ -561,8 +558,8 @@ fn run(command: &str, rest: &[String], a: &Args) -> Result<J> {
             json!({})
         }
         "profile list" => {
-            let mut d = Device::open(a.udid(), true, 1)?;
-            let mut s = d.connect_service(services::MC_INSTALL)?;
+            let mut d = Dev::open(a.udid(), a, 1)?;
+            let mut s = d.service(services::MC_INSTALL)?;
             let profiles =
                 services::profiles(&services::mc_install(&mut s, "GetProfileList", &[])?);
             for p in &profiles {
@@ -586,14 +583,14 @@ fn run(command: &str, rest: &[String], a: &Args) -> Result<J> {
         }
         "profile remove" => {
             let id = arg("identifier")?;
-            let mut d = Device::open(a.udid(), true, 1)?;
-            services::remove_profile(&mut d.connect_service(services::MC_INSTALL)?, id)?;
+            let mut d = Dev::open(a.udid(), a, 1)?;
+            services::remove_profile(&mut d.service(services::MC_INSTALL)?, id)?;
             say(format!("Removed profile {id}."));
             json!({"deviceIdentifier": d.udid(), "identifier": id})
         }
         "profile cloud-configuration" => {
-            let mut d = Device::open(a.udid(), true, 1)?;
-            let mut s = d.connect_service(services::MC_INSTALL)?;
+            let mut d = Dev::open(a.udid(), a, 1)?;
+            let mut s = d.service(services::MC_INSTALL)?;
             let r = services::mc_install(&mut s, "GetCloudConfiguration", &[])?;
             let config = r
                 .get("CloudConfiguration")
@@ -630,16 +627,16 @@ fn run(command: &str, rest: &[String], a: &Args) -> Result<J> {
                 }
                 None => None,
             };
-            let mut d = Device::open(a.udid(), true, 1)?;
-            let mut s = d.connect_service(services::OS_TRACE_RELAY)?;
+            let mut d = Dev::open(a.udid(), a, 1)?;
+            let mut s = d.service(services::OS_TRACE_RELAY)?;
             services::log_collect(&mut s, start, Path::new(out))?;
             say(format!("Wrote the log archive to {out}."));
             json!({"deviceIdentifier": d.udid(), "output": out})
         }
         "lockdown get" => {
             let (domain, key) = (a.opt("--domain"), rest.first().map(|s| s.as_str()));
-            let mut d = Device::open(a.udid(), true, 0)?;
-            let value = plist_json(&d.lockdown_session()?.get_value(domain, key)?);
+            let mut d = Dev::open(a.udid(), a, 0)?;
+            let value = plist_json(&d.lockdown()?.get_value(domain, key)?);
             say(match &value {
                 J::String(s) => s.clone(),
                 J::Array(_) | J::Object(_) => serde_json::to_string_pretty(&value)?,
@@ -652,15 +649,16 @@ fn run(command: &str, rest: &[String], a: &Args) -> Result<J> {
                 return bail("missing <key> <string value>");
             };
             let domain = a.opt("--domain");
-            let mut d = Device::open(a.udid(), true, 0)?;
-            d.lockdown_session()?
+            let mut d = Dev::open(a.udid(), a, 0)?;
+            d.lockdown()?
                 .set_value(domain, key, value.as_str().into())?;
             say(format!("{key} set to {value}."));
             json!({"deviceIdentifier": d.udid(), "domain": domain, "key": key, "value": value})
         }
         "remotepairing info" => {
-            let mut d = Device::open(a.udid(), true, 1)?;
-            let info = remote_pairing::peer_device_info(&mut d)?;
+            let mut d = Dev::open(a.udid(), a, 1)?;
+            let info =
+                remote_pairing::peer_device_info(d.service(remote_pairing::LOCKDOWN_SERVICE)?)?;
             say(serde_json::to_string_pretty(&info)?);
             json!({"deviceIdentifier": d.udid(), "peerDeviceInfo": info})
         }
@@ -711,6 +709,70 @@ pub fn open_tunnel(a: &Args) -> Result<tunnel::Tunnel> {
     tunnel::Tunnel::find(a.udid(), tunnel::api_addr(a.opt("--tunnel")))
 }
 
+const LOCKDOWN_REMOTE: &str = "com.apple.mobile.lockdown.remote.trusted";
+
+/// The device for lockdown's services: through the tunnel of `rxc tunnel run` when one is up for
+/// it, which spares usbmux's round trips and lockdown's TLS, else over usbmux.
+enum Dev {
+    Tunnel(tunnel::Tunnel, Option<lockdown::Lockdown>),
+    Usbmux(Device),
+}
+
+impl Dev {
+    /// Only a device named by `udid` goes through a tunnel: without one, usbmux picks the device.
+    fn open(udid: Option<&str>, a: &Args, spare_sockets: usize) -> Result<Dev> {
+        let api = tunnel::api_addr(a.opt("--tunnel"));
+        if let Some(u) = lockdown::requested_udid(udid) {
+            // a tunnel still starting answers 503, which `Tunnel::find` would wait out
+            match tunnel::http_get(api, &format!("/tunnels/{u}")) {
+                Ok((200, _)) => return Ok(Dev::Tunnel(tunnel::Tunnel::find(Some(&u), api)?, None)),
+                r => debug!("going over usbmux", "tunnel" => format!("{:?}", r.map(|r| r.0))),
+            }
+        }
+        Ok(Dev::Usbmux(Device::open(udid, true, spare_sockets)?))
+    }
+
+    fn udid(&self) -> &str {
+        match self {
+            Dev::Tunnel(t, _) => &t.udid,
+            Dev::Usbmux(d) => d.udid(),
+        }
+    }
+
+    fn entry(&self) -> usbmux::DeviceEntry {
+        match self {
+            Dev::Tunnel(t, _) => usbmux::DeviceEntry {
+                device_id: 0,
+                serial: t.udid.clone(),
+                connection_type: t.connection_type.clone(),
+            },
+            Dev::Usbmux(d) => d.entry.clone(),
+        }
+    }
+
+    fn service(&mut self, name: &str) -> Result<lockdown::DevStream> {
+        match self {
+            Dev::Tunnel(t, _) => Ok(lockdown::DevStream::Shim(t.connect_shim(name)?)),
+            Dev::Usbmux(d) => d.connect_service(name),
+        }
+    }
+
+    fn lockdown(&mut self) -> Result<&mut lockdown::Lockdown> {
+        match self {
+            Dev::Tunnel(t, l) => {
+                if l.is_none() {
+                    let s = lockdown::DevStream::Shim(t.connect_shim(LOCKDOWN_REMOTE)?);
+                    // lockdown's replies are bounded as over usbmux
+                    s.set_read_timeout(Some(usbmux::REPLY_TIMEOUT))?;
+                    *l = Some(lockdown::Lockdown { s: Some(s) });
+                }
+                Ok(l.as_mut().unwrap())
+            }
+            Dev::Usbmux(d) => d.lockdown_session(),
+        }
+    }
+}
+
 /// A device the way `devicectl list devices` describes it, from usbmux and lockdown's values
 /// (none when lockdown would not talk to us).
 fn device_json(entry: &usbmux::DeviceEntry, values: Option<&plist::Dictionary>) -> J {
@@ -757,25 +819,48 @@ fn device_json(entry: &usbmux::DeviceEntry, values: Option<&plist::Dictionary>) 
     })
 }
 
-fn list_devices() -> Result<J> {
-    let entries = usbmux::Mux::connect()?.list_devices()?;
-    let lookups: Vec<_> = entries
-        .into_iter()
-        .map(|e| {
-            std::thread::spawn(move || {
-                let v = Device::open(Some(&e.serial), true, 0)
-                    .and_then(|mut d| d.lockdown_session()?.get_value(None, None));
+fn list_devices(a: &Args) -> Result<J> {
+    let tunnels = tunnel::http_get(tunnel::api_addr(a.opt("--tunnel")), "/tunnels")
+        .and_then(|(_, body)| Ok(serde_json::from_str::<Vec<J>>(&body)?))
+        .unwrap_or_default();
+    let values = |udid: &str| {
+        Dev::open(Some(udid), a, 0).and_then(|mut d| d.lockdown()?.get_value(None, None))
+    };
+    let devices = std::thread::scope(|scope| {
+        // a device with a tunnel answers through it while usbmux lists the devices
+        let mut early: HashMap<&str, _> = tunnels
+            .iter()
+            .filter_map(|t| t["identifier"].as_str())
+            .map(|u| (u, scope.spawn(move || values(u))))
+            .collect();
+        let entries = usbmux::Mux::connect()?.list_devices()?;
+        let lookups: Vec<_> = entries
+            .into_iter()
+            .map(|e| {
+                let h = match early.remove(e.serial.as_str()) {
+                    Some(h) => h,
+                    None => {
+                        let u = e.serial.clone();
+                        scope.spawn(move || values(&u))
+                    }
+                };
+                (e, h)
+            })
+            .collect();
+        lookups
+            .into_iter()
+            .map(|(e, h)| {
+                let v = h.join().map_err(|_| Error::msg("device lookup panicked"))?;
                 if let Err(err) = &v {
                     debug!("lockdown did not answer", "device" => e.serial, "err" => err.0);
                 }
-                device_json(&e, v.ok().as_ref().and_then(|v| v.as_dictionary()))
+                Ok(device_json(
+                    &e,
+                    v.ok().as_ref().and_then(|v| v.as_dictionary()),
+                ))
             })
-        })
-        .collect();
-    let devices = lookups
-        .into_iter()
-        .map(|h| h.join().map_err(|_| Error::msg("device lookup panicked")))
-        .collect::<Result<Vec<J>>>()?;
+            .collect::<Result<Vec<J>>>()
+    })?;
     table(
         &["Name", "Identifier", "State", "Model"],
         devices
@@ -798,12 +883,18 @@ fn list_devices() -> Result<J> {
 }
 
 fn details(a: &Args) -> Result<J> {
-    let mut d = Device::open(a.udid(), true, 1)?;
-    let values = d.lockdown_session()?.get_value(None, None)?;
-    let mut s = d.connect_service(image::SERVICE)?;
-    let dev_mode = image::dev_mode_enabled(&mut s).unwrap_or(false);
-    let ddi = image::mounted(&mut s).unwrap_or(false);
-    let mut j = device_json(&d.entry, values.as_dictionary());
+    let mut d = Dev::open(a.udid(), a, 1)?;
+    let mut s = d.service(image::SERVICE)?;
+    // the image mounter answers while lockdown does
+    let mounter = std::thread::spawn(move || {
+        let dev_mode = image::dev_mode_enabled(&mut s).unwrap_or(false);
+        (dev_mode, image::mounted(&mut s).unwrap_or(false))
+    });
+    let values = d.lockdown()?.get_value(None, None)?;
+    let (dev_mode, ddi) = mounter
+        .join()
+        .map_err(|_| Error::msg("image mounter thread panicked"))?;
+    let mut j = device_json(&d.entry(), values.as_dictionary());
     j["deviceProperties"]["developerModeStatus"] =
         if dev_mode { "enabled" } else { "disabled" }.into();
     j["deviceProperties"]["ddiServicesAvailable"] = ddi.into();
@@ -827,8 +918,8 @@ fn details(a: &Args) -> Result<J> {
 fn apps(a: &Args) -> Result<J> {
     let all = a.flag("--include-all-apps");
     let defaults = all || a.flag("--include-default-apps");
-    let mut d = Device::open(a.udid(), true, 1)?;
-    let mut s = d.connect_service(services::INSTALLATION_PROXY)?;
+    let mut d = Dev::open(a.udid(), a, 1)?;
+    let mut s = d.service(services::INSTALLATION_PROXY)?;
     let request = services::browse_request(if defaults { "" } else { "User" }, all || !defaults);
     let s_of = |app: &plist::Dictionary, k: &str| {
         app.get(k)
@@ -883,9 +974,9 @@ fn install(a: &Args, path: &str) -> Result<J> {
     let p = path.to_string();
     // zip the bundle while the connection is being set up
     let prep = std::thread::spawn(move || services::prepare_install(Path::new(&p)));
-    let mut d = Device::open(a.udid(), true, 1)?;
+    let mut d = Dev::open(a.udid(), a, 1)?;
     debug!("installing", "path" => path, "device" => d.udid());
-    let mut s = d.connect_service(services::ZIP_CONDUIT)?;
+    let mut s = d.service(services::ZIP_CONDUIT)?;
     debug!("zip conduit connected");
     let (init, stream, bundle_id) = prep
         .join()
@@ -977,10 +1068,8 @@ fn ddi_dir() -> PathBuf {
 }
 
 /// The device's iOS version and its major number.
-fn ios_version(d: &mut Device) -> Result<(String, u32)> {
-    let v = d
-        .lockdown_session()?
-        .get_value(None, Some("ProductVersion"))?;
+fn ios_version(l: &mut lockdown::Lockdown) -> Result<(String, u32)> {
+    let v = l.get_value(None, Some("ProductVersion"))?;
     let v = v.as_string().unwrap_or("?").to_string();
     let major = v
         .split('.')
@@ -992,12 +1081,12 @@ fn ios_version(d: &mut Device) -> Result<(String, u32)> {
 
 /// Mounts the developer disk image unless it is there or `--no-auto-mount-ddis` says not to.
 fn ddi_services(a: &Args) -> Result<J> {
-    let mut d = Device::open(a.udid(), true, 2)?;
+    let mut d = Dev::open(a.udid(), a, 2)?;
     let udid = d.udid().to_string();
-    let mut s = d.connect_service(image::SERVICE)?;
+    let mut s = d.service(image::SERVICE)?;
     let mut mounted = image::mounted(&mut s)?;
     if !mounted && !a.flag("--no-auto-mount-ddis") {
-        let (version, major) = ios_version(&mut d)?;
+        let (version, major) = ios_version(d.lockdown()?)?;
         if major < 17 {
             return bail(format!(
                 "rxc mounts only the personalized developer disk images of iOS 17 and later, device runs {version}"
@@ -1005,7 +1094,7 @@ fn ddi_services(a: &Args) -> Result<J> {
         }
         if !image::dev_mode_enabled(&mut s).unwrap_or(false) {
             // as Xcode does: show the toggle in Settings
-            let _ = services::amfi(&mut d.connect_service(services::AMFI)?, 0);
+            let _ = services::amfi(&mut d.service(services::AMFI)?, 0);
             return bail(
                 "Developer Mode is disabled: turn it on in Settings > Privacy & Security > Developer Mode",
             );
@@ -1015,6 +1104,15 @@ fn ddi_services(a: &Args) -> Result<J> {
                 "no developer disk image: copy Xcode's with `rxc devicectl manage ddis update --source-dir <dir>`",
             )
         })?;
+        let (mut d, s) = match d {
+            Dev::Usbmux(d) => (d, s),
+            // mounting asks lockdown for more than the tunnel's lockdown answers
+            Dev::Tunnel(..) => {
+                let mut d = Device::open(Some(&udid), true, 2)?;
+                let s = d.connect_service(image::SERVICE)?;
+                (d, s)
+            }
+        };
         image::mount(&mut d, s, &path)?;
         mounted = true;
     }
@@ -1028,10 +1126,13 @@ fn ddi_services(a: &Args) -> Result<J> {
 /// AMFI action 1 turns developer mode on and restarts the device, action 2 then confirms it in
 /// place of the prompt on the device. When action 1 is refused (a passcode is set), action 0 at
 /// least reveals the toggle in Settings.
-fn developer_mode(udid: Option<&str>) -> Result<J> {
+fn developer_mode(udid: Option<&str>, a: &Args) -> Result<J> {
     use std::time::{Duration, Instant};
-    let mut d = Device::open(udid, true, 2)?;
-    let (version, major) = ios_version(&mut d)?;
+    let mut d = Dev::open(udid, a, 2)?;
+    let mut s = d.service(image::SERVICE)?;
+    // the image mounter answers while lockdown does
+    let enabled = std::thread::spawn(move || image::dev_mode_enabled(&mut s));
+    let (version, major) = ios_version(d.lockdown()?)?;
     if major < 16 {
         return bail(format!(
             "Developer Mode came with iOS 16, this device runs iOS {version}"
@@ -1039,7 +1140,10 @@ fn developer_mode(udid: Option<&str>) -> Result<J> {
     }
     let udid = d.udid().to_string();
     let result = json!({"deviceIdentifier": udid, "developerModeStatus": "enabled"});
-    if image::dev_mode_enabled(&mut d.connect_service(image::SERVICE)?)? {
+    let enabled = enabled
+        .join()
+        .map_err(|_| Error::msg("image mounter thread panicked"))?;
+    if enabled? {
         say("Developer Mode is already enabled.");
         return Ok(result);
     }
@@ -1047,7 +1151,7 @@ fn developer_mode(udid: Option<&str>) -> Result<J> {
         Device::open(Some(udid), true, 0)
             .and_then(|mut d| services::amfi(&mut d.connect_service(services::AMFI)?, action))
     };
-    if let Err(e) = services::amfi(&mut d.connect_service(services::AMFI)?, 1) {
+    if let Err(e) = services::amfi(&mut d.service(services::AMFI)?, 1) {
         let _ = amfi(&udid, 0);
         return bail(format!(
             "the device refused to enable Developer Mode ({e}); turn it on in Settings > Privacy & Security > Developer Mode"

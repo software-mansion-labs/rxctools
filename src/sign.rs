@@ -233,6 +233,8 @@ fn sign_nested(
     signer: Option<&Signer>,
     prov: Option<&Provision>,
 ) -> Result<()> {
+    use rayon::prelude::*;
+    let mut signing = vec![];
     for p in sorted_entries(dir)? {
         let ft = std::fs::symlink_metadata(&p)?.file_type();
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or_default();
@@ -240,19 +242,19 @@ fn sign_nested(
             if ext == "dSYM" {
                 continue;
             } else if BUNDLE_EXTENSIONS.contains(&ext) && p.join("Info.plist").exists() {
-                match prov {
-                    // extensions and the apps in Watch/ and AppClips/ need a profile of their own
-                    Some(prov) if ext == "appex" || ext == "app" => {
-                        prepare(&p, prov, None)?;
-                    }
-                    _ => sign_bundle(&p, signer, None, None)?,
-                }
+                signing.push(p);
             } else {
                 sign_nested(&p, main_exe, signer, prov)?;
             }
         } else if ft.is_file() && p != main_exe && is_macho(&p)? {
+            signing.push(p);
+        }
+    }
+    // the bundles and Mach-O files side by side sign on all cores
+    signing.into_par_iter().try_for_each(|p| {
+        if !p.is_dir() {
             let stem = p.file_stem().unwrap_or_default().to_string_lossy();
-            sign_file(
+            return sign_file(
                 &p,
                 &Code {
                     ident: &stem,
@@ -261,10 +263,15 @@ fn sign_nested(
                     resources: None,
                     entitlements: None,
                 },
-            )?;
+            );
         }
-    }
-    Ok(())
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or_default();
+        match prov {
+            // extensions and the apps in Watch/ and AppClips/ need a profile of their own
+            Some(prov) if ext == "appex" || ext == "app" => prepare(&p, prov, None).map(|_| ()),
+            _ => sign_bundle(&p, signer, None, None),
+        }
+    })
 }
 
 fn is_macho(p: &Path) -> Result<bool> {
@@ -531,39 +538,55 @@ fn cms(s: &Signer, cd: &[u8]) -> Result<Vec<u8>> {
 /// `_CodeSignature/CodeResources` with Xcode's iOS rules: every file but the executable, SHA-1
 /// in `files`, SHA-256 in `files2`.
 fn code_resources(bundle: &Path, exe: &str) -> Result<Vec<u8>> {
+    use rayon::prelude::*;
     let (mut files, mut files2) = (Dictionary::new(), Dictionary::new());
-    for rel in tree(bundle)? {
-        let name = rel.rsplit('/').next().unwrap_or_default();
-        if rel == exe
-            || rel == "_CodeSignature/CodeResources"
-            || name == ".DS_Store"
-            || rel.ends_with(".lproj/locversion.plist")
-        {
-            continue;
-        }
-        let optional = rel.contains(".lproj/") && !rel.starts_with("Base.lproj/");
-        let p = bundle.join(&rel);
-        let mut entry = Dictionary::new();
-        if std::fs::symlink_metadata(&p)?.file_type().is_symlink() {
-            let target = std::fs::read_link(&p)?.to_string_lossy().into_owned();
-            entry.insert("symlink".into(), target.into());
-        } else {
+    let rels: Vec<String> = tree(bundle)?
+        .into_iter()
+        .filter(|rel| {
+            let name = rel.rsplit('/').next().unwrap_or_default();
+            !(rel == exe
+                || rel == "_CodeSignature/CodeResources"
+                || name == ".DS_Store"
+                || rel.ends_with(".lproj/locversion.plist"))
+        })
+        .collect();
+    // the files hash on all cores; symlinks have none
+    let hashes = rels
+        .par_iter()
+        .map(|rel| {
+            let p = bundle.join(rel);
+            if std::fs::symlink_metadata(&p)?.file_type().is_symlink() {
+                return Ok(None);
+            }
             let data = std::fs::read(&p)?;
-            let sha1 = Value::Data(digest(&SHA1, &data).as_ref().to_vec());
-            files.insert(
-                rel.clone(),
-                match optional {
-                    true => Value::Dictionary(Dictionary::from_iter([
-                        ("hash".to_string(), sha1),
-                        ("optional".to_string(), true.into()),
-                    ])),
-                    false => sha1,
-                },
-            );
-            entry.insert(
-                "hash2".into(),
-                Value::Data(digest(&SHA256, &data).as_ref().to_vec()),
-            );
+            Ok(Some((digest(&SHA1, &data), digest(&SHA256, &data))))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (rel, hash) in rels.into_iter().zip(hashes) {
+        let optional = rel.contains(".lproj/") && !rel.starts_with("Base.lproj/");
+        let mut entry = Dictionary::new();
+        match hash {
+            None => {
+                let target = std::fs::read_link(bundle.join(&rel))?;
+                entry.insert(
+                    "symlink".into(),
+                    target.to_string_lossy().into_owned().into(),
+                );
+            }
+            Some((sha1, sha256)) => {
+                let sha1 = Value::Data(sha1.as_ref().to_vec());
+                files.insert(
+                    rel.clone(),
+                    match optional {
+                        true => Value::Dictionary(Dictionary::from_iter([
+                            ("hash".to_string(), sha1),
+                            ("optional".to_string(), true.into()),
+                        ])),
+                        false => sha1,
+                    },
+                );
+                entry.insert("hash2".into(), Value::Data(sha256.as_ref().to_vec()));
+            }
         }
         if optional {
             entry.insert("optional".into(), true.into());
@@ -676,24 +699,74 @@ fn find_payload_app(dir: &Path) -> Result<PathBuf> {
 }
 
 fn zip_dir(src: &Path, out: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use rayon::prelude::*;
     let zerr = |e: zip::result::ZipError| Error::msg(format!("{}: {e}", out.display()));
     let mut w = zip::ZipWriter::new(std::fs::File::create(out)?);
-    for rel in tree(src)? {
-        let p = src.join(&rel);
-        let meta = std::fs::symlink_metadata(&p)?;
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .unix_permissions(meta.permissions().mode());
-        if meta.file_type().is_symlink() {
-            w.add_symlink(rel, std::fs::read_link(&p)?.to_string_lossy(), opts)
-                .map_err(zerr)?;
-        } else {
-            w.start_file(rel, opts).map_err(zerr)?;
-            std::io::copy(&mut std::fs::File::open(&p)?, &mut w)?;
+    let files = tree(src)?;
+    let len = |rel: &String| std::fs::symlink_metadata(src.join(rel)).map_or(0, |m| m.len());
+    let mut rest = &files[..];
+    while let [first, ..] = rest {
+        // a file bigger than a batch goes straight into the archive
+        if len(first) > ZIP_BATCH {
+            add_file(&mut w, src, first)?;
+            rest = &rest[1..];
+            continue;
         }
+        // the others deflate on all cores, the archive then takes them in order; a batch of up
+        // to ZIP_BATCH bytes at a time, so a big app is not held in memory whole
+        let mut size = 0;
+        let n = rest
+            .iter()
+            .take_while(|rel| {
+                size += len(rel);
+                size <= ZIP_BATCH
+            })
+            .count();
+        let (batch, more) = rest.split_at(n);
+        let parts = batch
+            .par_iter()
+            .map(|rel| zip_file(src, rel))
+            .collect::<Result<Vec<_>>>()?;
+        for p in parts {
+            w.merge_archive(p).map_err(zerr)?;
+        }
+        rest = more;
     }
     w.finish().map_err(zerr)?;
+    Ok(())
+}
+
+// small in tests, whose app then takes both ways into the archive
+const ZIP_BATCH: u64 = if cfg!(test) { 16 << 10 } else { 256 << 20 };
+
+/// The file or symlink `rel` under `src`, deflated into an archive in memory.
+fn zip_file(src: &Path, rel: &str) -> Result<zip::ZipArchive<std::io::Cursor<Vec<u8>>>> {
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+    add_file(&mut w, src, rel)?;
+    w.finish_into_readable()
+        .map_err(|e| Error::msg(format!("{rel}: {e}")))
+}
+
+/// Deflates the file or symlink `rel` under `src` into `w`.
+fn add_file<W: std::io::Write + std::io::Seek>(
+    w: &mut zip::ZipWriter<W>,
+    src: &Path,
+    rel: &str,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let zerr = |e: zip::result::ZipError| Error::msg(format!("{rel}: {e}"));
+    let p = src.join(rel);
+    let meta = std::fs::symlink_metadata(&p)?;
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .unix_permissions(meta.permissions().mode());
+    if meta.file_type().is_symlink() {
+        w.add_symlink(rel, std::fs::read_link(&p)?.to_string_lossy(), opts)
+            .map_err(zerr)?;
+    } else {
+        w.start_file(rel, opts).map_err(zerr)?;
+        std::io::copy(&mut std::fs::File::open(&p)?, w)?;
+    }
     Ok(())
 }
 
