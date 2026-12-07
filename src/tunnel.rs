@@ -141,6 +141,12 @@ impl Write for MioSock {
             MioSock::Unix(s) => s.write(b),
         }
     }
+    fn write_vectored(&mut self, b: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        match self {
+            MioSock::Tcp(s) => s.write_vectored(b),
+            MioSock::Unix(s) => s.write_vectored(b),
+        }
+    }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }

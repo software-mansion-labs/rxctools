@@ -42,6 +42,13 @@ impl Write for Stream {
             Stream::Unix(s) => s.write(buf),
         }
     }
+    // a TLS flight in one write: record by record, each handshake took a round trip longer
+    fn write_vectored(&mut self, b: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        match self {
+            Stream::Tcp(s) => s.write_vectored(b),
+            Stream::Unix(s) => s.write_vectored(b),
+        }
+    }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }

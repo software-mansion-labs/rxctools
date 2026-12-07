@@ -799,10 +799,16 @@ fn list_devices() -> Result<J> {
 
 fn details(a: &Args) -> Result<J> {
     let mut d = Device::open(a.udid(), true, 1)?;
-    let values = d.lockdown_session()?.get_value(None, None)?;
     let mut s = d.connect_service(image::SERVICE)?;
-    let dev_mode = image::dev_mode_enabled(&mut s).unwrap_or(false);
-    let ddi = image::mounted(&mut s).unwrap_or(false);
+    // the image mounter answers while lockdown does
+    let mounter = std::thread::spawn(move || {
+        let dev_mode = image::dev_mode_enabled(&mut s).unwrap_or(false);
+        (dev_mode, image::mounted(&mut s).unwrap_or(false))
+    });
+    let values = d.lockdown_session()?.get_value(None, None)?;
+    let (dev_mode, ddi) = mounter
+        .join()
+        .map_err(|_| Error::msg("image mounter thread panicked"))?;
     let mut j = device_json(&d.entry, values.as_dictionary());
     j["deviceProperties"]["developerModeStatus"] =
         if dev_mode { "enabled" } else { "disabled" }.into();
