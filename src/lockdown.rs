@@ -17,8 +17,6 @@ pub const LOCKDOWN_PORT: u16 = 62078;
 pub enum DevStream {
     Plain(Stream),
     Tls(Box<StreamOwned<ClientConnection, Stream>>),
-    /// Through the tunnel.
-    Shim(crate::tunnel::Shim),
 }
 
 impl DevStream {
@@ -26,7 +24,6 @@ impl DevStream {
         match self {
             DevStream::Plain(s) => s.set_read_timeout(t),
             DevStream::Tls(s) => s.sock.set_read_timeout(t),
-            DevStream::Shim(s) => s.s.set_read_timeout(t),
         }
     }
 }
@@ -36,7 +33,6 @@ impl Read for DevStream {
         match self {
             DevStream::Plain(s) => s.read(buf),
             DevStream::Tls(s) => s.read(buf),
-            DevStream::Shim(s) => s.read(buf),
         }
     }
 }
@@ -46,14 +42,12 @@ impl Write for DevStream {
         match self {
             DevStream::Plain(s) => s.write(buf),
             DevStream::Tls(s) => s.write(buf),
-            DevStream::Shim(s) => s.write(buf),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             DevStream::Plain(s) => s.flush(),
             DevStream::Tls(s) => s.flush(),
-            DevStream::Shim(s) => s.flush(),
         }
     }
 }

@@ -553,14 +553,31 @@ fn code_resources(bundle: &Path, exe: &str) -> Result<Vec<u8>> {
     // the files hash on all cores; symlinks have none
     let hashes = rels
         .par_iter()
-        .map(|rel| {
-            let p = bundle.join(rel);
-            if std::fs::symlink_metadata(&p)?.file_type().is_symlink() {
-                return Ok(None);
-            }
-            let data = std::fs::read(&p)?;
-            Ok(Some((digest(&SHA1, &data), digest(&SHA256, &data))))
-        })
+        .map_init(
+            || vec![0u8; 64 << 10],
+            |buf, rel| {
+                use std::io::Read;
+                let p = bundle.join(rel);
+                if std::fs::symlink_metadata(&p)?.file_type().is_symlink() {
+                    return Ok(None);
+                }
+                let mut f = std::fs::File::open(&p)?;
+                let mut sha1 = ring::digest::Context::new(&SHA1);
+                let mut sha256 = ring::digest::Context::new(&SHA256);
+                loop {
+                    match f.read(buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            sha1.update(&buf[..n]);
+                            sha256.update(&buf[..n]);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Ok(Some((sha1.finish(), sha256.finish())))
+            },
+        )
         .collect::<Result<Vec<_>>>()?;
     for (rel, hash) in rels.into_iter().zip(hashes) {
         let optional = rel.contains(".lproj/") && !rel.starts_with("Base.lproj/");

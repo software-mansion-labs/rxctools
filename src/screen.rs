@@ -75,10 +75,7 @@ pub fn start(dev: &mut Device) -> Result<(Stream, Touch)> {
     let connect = |service| -> Result<XpcConn<TcpStream>> {
         let s = t.tunnel.connect_service(service)?;
         s.set_read_timeout(Some(Duration::from_secs(10)))?;
-        // the touch connection never reads, so its handshake is finished here
-        let mut c = XpcConn::connect(s)?;
-        c.handshake()?;
-        Ok(c)
+        XpcConn::connect(s)
     };
     let display = connect(DISPLAY_SERVICE)?;
     let (audio, video) = (t.tunnel.bind_udp()?, t.tunnel.bind_udp()?);

@@ -3,7 +3,7 @@
 //! pair-verify (X25519, Ed25519) as sans-IO state machines over TLV8 messages, and the encrypted
 //! session they lead to. The caller moves the messages in whatever envelope its transport uses.
 
-use crate::lockdown::DevStream;
+use crate::lockdown::Device;
 use crate::util::{Error, Result, bail};
 use num_bigint::BigUint;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
@@ -16,9 +16,10 @@ use std::io::{Read, Write};
 
 pub const LOCKDOWN_SERVICE: &str = "com.apple.dt.remotepairingdeviced.lockdown";
 
-/// The device's `peerDeviceInfo`, from remotepairingdeviced's handshake over `s`, a connection to
-/// [`LOCKDOWN_SERVICE`]. Reads metadata only; it neither pairs nor verifies.
-pub fn peer_device_info(mut s: DevStream) -> Result<J> {
+/// The device's `peerDeviceInfo`, from remotepairingdeviced's handshake. Reads metadata only; it
+/// neither pairs nor verifies.
+pub fn peer_device_info(dev: &mut Device) -> Result<J> {
+    let mut s = dev.connect_service(LOCKDOWN_SERVICE)?;
     // a stuck remotepairingdeviced may never answer
     s.set_read_timeout(Some(crate::usbmux::REPLY_TIMEOUT))?;
     s.write_all(&rppairing_frame(&json!({

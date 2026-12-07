@@ -328,20 +328,16 @@ pub struct XpcConn<S: Read + Write> {
     bufs: [Vec<u8>; 2],
     opened: [bool; 2],
     out: Vec<u8>,
-    /// The handshake's replies are still to be read.
-    handshake: bool,
 }
 
 impl<S: Read + Write> XpcConn<S> {
-    /// HTTP/2 preface + settings and the three-message XPC handshake. They go out with the first
-    /// message, and their replies are read before the first reply: a round trip less.
+    /// HTTP/2 preface + settings and the three-message XPC handshake, all written in one go.
     pub fn connect(s: S) -> Result<XpcConn<S>> {
         let mut c = XpcConn {
             s,
             bufs: [vec![], vec![]],
             opened: [false; 2],
             out: Vec::with_capacity(512),
-            handshake: true,
         };
         c.out.extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
         let mut settings = vec![];
@@ -375,18 +371,11 @@ impl<S: Read + Write> XpcConn<S> {
                 id: 0,
             },
         );
+        c.flush()?;
+        c.recv(CLIENT_SERVER)?;
+        c.recv(SERVER_CLIENT)?;
+        c.recv(CLIENT_SERVER)?;
         Ok(c)
-    }
-
-    /// Sends the handshake, if no message took it yet, and reads its replies.
-    pub fn handshake(&mut self) -> Result<()> {
-        if std::mem::take(&mut self.handshake) {
-            self.flush()?;
-            self.recv(CLIENT_SERVER)?;
-            self.recv(SERVER_CLIENT)?;
-            self.recv(CLIENT_SERVER)?;
-        }
-        Ok(())
     }
 
     fn queue(&mut self, stream: u32, m: &Message) {
@@ -447,7 +436,6 @@ impl<S: Read + Write> XpcConn<S> {
 
     /// Next XPC message on `stream`.
     pub fn recv(&mut self, stream: u32) -> Result<Message> {
-        self.handshake()?;
         let i = (stream == SERVER_CLIENT) as usize;
         loop {
             let b = &self.bufs[i];
@@ -579,63 +567,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn handshake_goes_out_with_the_first_message() {
-        struct Duplex(std::io::Cursor<Vec<u8>>, Vec<Vec<u8>>);
-        impl Read for Duplex {
-            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-                self.0.read(b)
-            }
-        }
-        impl Write for Duplex {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.1.push(b.to_vec());
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let msg = |body| {
-            let m = Message {
-                flags: ALWAYS_SET,
-                body,
-                id: 0,
-            };
-            encode_message(&m)
-        };
-        // the device's three handshake replies, then its reply
-        let mut device = vec![];
-        for stream in [CLIENT_SERVER, SERVER_CLIENT, CLIENT_SERVER] {
-            h2_frame(&mut device, H2_DATA, 0, stream, &msg(None));
-        }
-        let reply = xdict(vec![("ok", true.into())]);
-        h2_frame(
-            &mut device,
-            H2_DATA,
-            0,
-            SERVER_CLIENT,
-            &msg(Some(reply.clone())),
-        );
-        let mut c = XpcConn::connect(Duplex(std::io::Cursor::new(device), vec![])).unwrap();
-        assert!(c.s.1.is_empty());
-        c.send(xdict(vec![("q", true.into())]), 0).unwrap();
-        assert_eq!(
-            c.s.1.len(),
-            1,
-            "preface, handshake and message in one write"
-        );
-        assert!(c.s.1[0].starts_with(b"PRI * HTTP/2.0"));
-        assert_eq!(c.recv_body(SERVER_CLIENT).unwrap(), reply);
-    }
-
-    #[test]
     fn big_messages_go_out_in_16k_frames() {
         let mut c = XpcConn {
             s: std::io::Cursor::new(vec![]),
             bufs: [vec![], vec![]],
             opened: [true; 2],
             out: vec![],
-            handshake: false,
         };
         let body = Some(X::Data(vec![0; 40000]));
         c.queue(
